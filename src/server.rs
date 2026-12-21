@@ -500,6 +500,52 @@ mod tests {
         upstream_dummy_server_handle.stop().unwrap();
     }
 
+    /// A request whose params nest `$serde_json::private::RawValue` objects: each one
+    /// made serde_json (before 1.0.157, RUSTSEC-2026-0650) re-parse its string with a
+    /// fresh depth budget, so the 128-level guard never fired and `params.parse::<JsonValue>()`
+    /// overflowed the stack. That aborts the whole process: one 50 KB request from any
+    /// caller took Subway down. It must be refused like any other bad params.
+    #[tokio::test]
+    async fn nested_raw_value_params_are_refused_not_a_stack_overflow() {
+        fn escape(s: &str) -> String {
+            // \u escapes keep the growth per layer linear (plain backslashes double it)
+            s.replace('\\', "\\u005c").replace('"', "\\u0022")
+        }
+        let mut inner = String::from("0");
+        for _ in 0..60 {
+            let object = format!("{{\"$serde_json::private::RawValue\":\"{}\"}}", escape(&inner));
+            inner = format!("{}{}{}", "[".repeat(100), object, "]".repeat(100));
+        }
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{PHO}","params":[{inner}]}}"#);
+        assert!(body.len() < 64 * 1024, "{} bytes", body.len());
+
+        let (endpoint, upstream_dummy_server_handle) = upstream_dummy_server("127.0.0.1:9963").await;
+        let subway_server = subway_server(endpoint, 9953, None, None).await;
+        let url = format!("ws://{}", subway_server.addr);
+        let client = ws_client(&url).await;
+
+        // Sent as raw bytes: a jsonrpsee client would refuse to serialize these params.
+        let reply = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut socket = tokio::net::TcpStream::connect(subway_server.addr).await.unwrap();
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                subway_server.addr,
+                body.len()
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).await.unwrap();
+            reply
+        };
+        assert!(reply.contains(r#""error""#) && !reply.contains(BAR), "{reply}");
+        // and the server is still there
+        assert_eq!(BAR, client.request::<String, _>(PHO, rpc_params!()).await.unwrap());
+
+        subway_server.handle.stop().unwrap();
+        upstream_dummy_server_handle.stop().unwrap();
+    }
+
     async fn ws_client(url: &str) -> WsClient {
         WsClientBuilder::default()
             .request_timeout(std::time::Duration::from_secs(60))
