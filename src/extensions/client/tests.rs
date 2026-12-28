@@ -324,7 +324,16 @@ const RESEND_WINDOW: Duration = Duration::from_millis(1500);
 
 #[test]
 fn submissions_are_recognised() {
-    for method in SUBMISSIONS {
+    // written out, so that a name missing from the list is noticed
+    let expected = [
+        "author_submitExtrinsic",
+        "author_submitAndWatchExtrinsic",
+        "transactionWatch_v1_submitAndWatch",
+        "transaction_v1_broadcast",
+        "eth_sendRawTransaction",
+    ];
+    assert_eq!(SUBMISSIONS.len(), expected.len());
+    for method in expected {
         let (response, _rx) = tokio::sync::oneshot::channel();
         let message = Message::Request {
             method: method.into(),
