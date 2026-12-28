@@ -456,6 +456,74 @@ async fn submission_waits_for_the_next_socket_when_the_current_one_is_gone() {
     assert!(node2.calls.try_recv().is_err(), "sent more than once");
 }
 
+#[tokio::test]
+async fn a_refused_submission_keeps_the_nodes_answer() {
+    let mut builder = TestServerBuilder::new();
+    builder.register_error_subscription(
+        "author_submitAndWatchExtrinsic",
+        "author_extrinsicUpdate",
+        "author_unwatchExtrinsic",
+    );
+    let (addr1, _server1) = builder.build().await;
+    let mut node2 = FakeNode::new().await;
+    let client = Client::with_endpoints([format!("ws://{addr1}"), node2.url()]).unwrap();
+
+    let res = client
+        .subscribe(
+            "author_submitAndWatchExtrinsic",
+            vec!["0x00".into()],
+            "author_unwatchExtrinsic",
+        )
+        .await;
+    match res {
+        Err(Error::Call(err)) => assert_eq!((err.code(), err.message()), (1010, "Invalid Transaction")),
+        other => panic!("expected the node's refusal, got {other:?}"),
+    }
+    tokio::time::sleep(RESEND_WINDOW).await;
+    assert!(
+        node2.watches.try_recv().is_err(),
+        "a refused submission went to a second node"
+    );
+}
+
+#[tokio::test]
+async fn submission_goes_to_the_node_that_accepts_a_connection() {
+    // nothing listens on the first endpoint, so nothing can be written to it
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let mut node2 = FakeNode::new().await;
+    let client = Client::with_endpoints([format!("ws://{closed_addr}"), node2.url()]).unwrap();
+
+    let answer = async { node2.calls.recv().await.unwrap().respond("0xhash".into()) };
+    let (res, _) = tokio::join!(client.request("author_submitExtrinsic", vec!["0x00".into()]), answer);
+    assert_eq!(res.unwrap(), JsonValue::from("0xhash"));
+}
+
+#[tokio::test]
+async fn a_read_keeps_its_three_attempts() {
+    let (addr, handle, mut rx, _) = dummy_server().await;
+    let client = Client::with_options(
+        [format!("ws://{addr}")],
+        ClientOptions {
+            request_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut unanswered = vec![];
+    let attempts = async {
+        for _ in 0..3 {
+            unanswered.push(rx.recv().await.unwrap());
+        }
+    };
+    let (res, _) = tokio::join!(client.request("mock_rpc", vec![]), attempts);
+    assert!(res.is_err());
+    assert!(rx.try_recv().is_err(), "more than three attempts");
+    handle.stop().unwrap();
+}
+
 // a dummy server that also answers system_health with `health`
 async fn health_server(
     health: JsonValue,
