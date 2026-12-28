@@ -500,6 +500,137 @@ async fn submission_goes_to_the_node_that_accepts_a_connection() {
     assert_eq!(res.unwrap(), JsonValue::from("0xhash"));
 }
 
+// an address nothing listens on yet
+async fn closed_addr() -> std::net::SocketAddr {
+    tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+// a node that comes up at `addr`, for calls of both forms
+async fn node_at(addr: std::net::SocketAddr) -> (jsonrpsee::server::ServerHandle, mpsc::Receiver<String>) {
+    let (seen_tx, seen) = mpsc::channel::<String>(16);
+    let mut module = jsonrpsee::server::RpcModule::new(());
+    for method in ["author_submitExtrinsic", "mock_rpc"] {
+        let seen = seen_tx.clone();
+        module
+            .register_async_method(method, move |_, _, _| {
+                let seen = seen.clone();
+                async move {
+                    seen.send(method.into()).await.unwrap();
+                    "0xhash"
+                }
+            })
+            .unwrap();
+    }
+    module
+        .register_subscription(
+            "author_submitAndWatchExtrinsic",
+            "author_extrinsicUpdate",
+            "author_unwatchExtrinsic",
+            move |_, pending, _, _| {
+                let seen = seen_tx.clone();
+                async move {
+                    seen.send("author_submitAndWatchExtrinsic".into()).await.unwrap();
+                    let _sink = pending.accept().await?;
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+    let server = jsonrpsee::server::ServerBuilder::default().build(addr).await.unwrap();
+    (server.start(module), seen)
+}
+
+// longer than any wait between two connection attempts in these tests
+const RECONNECT_WINDOW: Duration = Duration::from_secs(8);
+
+#[tokio::test]
+async fn submission_is_not_written_once_its_time_is_up() {
+    let addr = closed_addr().await;
+    let client = Client::with_options(
+        [format!("ws://{addr}")],
+        ClientOptions {
+            request_timeout: Some(Duration::from_millis(700)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let (submit, watch) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client.request("author_submitExtrinsic", vec!["0x00".into()]),
+            client.subscribe(
+                "author_submitAndWatchExtrinsic",
+                vec!["0x00".into()],
+                "author_unwatchExtrinsic"
+            )
+        )
+    })
+    .await
+    .expect("the submissions got no answer");
+    let waited = started.elapsed();
+    assert_eq!(submit.unwrap_err().code(), jsonrpsee::types::error::INTERNAL_ERROR_CODE);
+    assert!(matches!(watch, Err(Error::RequestTimeout)));
+    assert!(
+        waited >= Duration::from_millis(700) && waited < Duration::from_millis(1500),
+        "answered after {waited:?}"
+    );
+
+    let (_server, mut seen) = node_at(addr).await;
+    // a call taken now is served, so the queue has been worked through
+    let read = tokio::time::timeout(RECONNECT_WINDOW, client.request("mock_rpc", vec![])).await;
+    assert_eq!(read.unwrap().unwrap(), JsonValue::from("0xhash"));
+    tokio::time::sleep(RESEND_WINDOW).await;
+    assert_eq!(seen.recv().await.unwrap(), "mock_rpc");
+    assert!(seen.try_recv().is_err(), "a late submission was written");
+}
+
+#[tokio::test]
+async fn submission_is_not_written_when_nobody_waits_for_it() {
+    let addr = closed_addr().await;
+    let client = Client::with_endpoints([format!("ws://{addr}")]).unwrap();
+
+    // both callers leave long before the 30 s limit
+    let left = tokio::time::timeout(Duration::from_millis(300), async {
+        tokio::join!(
+            client.request("author_submitExtrinsic", vec!["0x00".into()]),
+            client.subscribe(
+                "author_submitAndWatchExtrinsic",
+                vec!["0x00".into()],
+                "author_unwatchExtrinsic"
+            )
+        )
+    })
+    .await;
+    assert!(left.is_err());
+
+    let (_server, mut seen) = node_at(addr).await;
+    let read = tokio::time::timeout(RECONNECT_WINDOW, client.request("mock_rpc", vec![])).await;
+    assert_eq!(read.unwrap().unwrap(), JsonValue::from("0xhash"));
+    tokio::time::sleep(RESEND_WINDOW).await;
+    assert_eq!(seen.recv().await.unwrap(), "mock_rpc");
+    assert!(seen.try_recv().is_err(), "an abandoned submission was written");
+}
+
+#[tokio::test]
+async fn submission_that_waited_within_its_time_is_written_once() {
+    let addr = closed_addr().await;
+    let client = Client::with_endpoints([format!("ws://{addr}")]).unwrap();
+    let node = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        node_at(addr).await
+    };
+    let (res, (_server, mut seen)) = tokio::join!(client.request("author_submitExtrinsic", vec!["0x00".into()]), node);
+    assert_eq!(res.unwrap(), JsonValue::from("0xhash"));
+    tokio::time::sleep(RESEND_WINDOW).await;
+    assert_eq!(seen.recv().await.unwrap(), "author_submitExtrinsic");
+    assert!(seen.try_recv().is_err(), "sent more than once");
+}
+
 #[tokio::test]
 async fn a_read_keeps_its_three_attempts() {
     let (addr, handle, mut rx, _) = dummy_server().await;
