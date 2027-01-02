@@ -41,6 +41,7 @@ pub struct Client {
     sender: tokio::sync::mpsc::Sender<Message>,
     rotation_notify: Arc<Notify>,
     retries: u32,
+    request_timeout: Duration,
     background_task: tokio::task::JoinHandle<()>,
     failback_task: Option<tokio::task::JoinHandle<()>>,
     unready_task: Option<tokio::task::JoinHandle<()>>,
@@ -70,7 +71,8 @@ pub struct ClientConfig {
     #[serde(default)]
     pub request_timeout_seconds: Option<u64>,
     /// Attempts per request, including the first (default 3). 1 = never retry,
-    /// so a slow call is never re-run on another endpoint.
+    /// so a slow call is never re-run on another endpoint. A transaction
+    /// submission is never retried, whatever this says (see SUBMISSIONS).
     #[serde(default)]
     #[garde(inner(range(min = 1)))]
     pub retries: Option<u32>,
@@ -167,6 +169,23 @@ async fn check_endpoint_ready(endpoint: &str) -> Result<(), anyhow::Error> {
     }
 }
 
+/// Calls that hand a signed transaction to a node. Once one was written to a
+/// node it is never sent again: the node may have accepted it before its socket
+/// was lost or its answer was late, and a second copy can be refused (1010,
+/// 1012, 1013) while the first one lands, which the caller would read as "not
+/// sent". The caller gets an internal error instead: the outcome is unknown.
+///
+/// One that waits for a connection waits no longer than the request timeout,
+/// counted from the moment the client takes it. After that the caller has its
+/// error and the call is never written.
+const SUBMISSIONS: [&str; 5] = [
+    "author_submitExtrinsic",
+    "author_submitAndWatchExtrinsic",
+    "transactionWatch_v1_submitAndWatch",
+    "transaction_v1_broadcast",
+    "eth_sendRawTransaction",
+];
+
 pub fn bool_true() -> bool {
     true
 }
@@ -192,6 +211,26 @@ enum Message {
     /// Rotate if still connected to this endpoint index (sent by the unready
     /// probe; a rotation or failback in between makes it stale).
     RotateFrom(usize),
+}
+
+impl Message {
+    fn is_submission(&self) -> bool {
+        match self {
+            Message::Request { method, .. } | Message::Subscribe { subscribe: method, .. } => {
+                SUBMISSIONS.contains(&method.as_str())
+            }
+            _ => false,
+        }
+    }
+
+    /// Nobody waits for the answer: the caller is gone or its time is up.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Message::Request { response, .. } => response.is_closed(),
+            Message::Subscribe { response, .. } => response.is_closed(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -324,6 +363,21 @@ impl Client {
                     .saturating_add(Duration::from_secs(5));
 
                 tokio::spawn(async move {
+                    let submission = message.is_submission();
+
+                    if submission && message.is_abandoned() {
+                        return;
+                    }
+
+                    // The socket is already gone, so nothing would be sent: put a
+                    // submission back in the queue for the next connection, as its
+                    // one attempt must not be spent on this.
+                    if submission && !ws.is_connected() {
+                        tokio::time::sleep(get_backoff_time(&request_backoff_counter)).await;
+                        tx.send(message).await.expect("Failed to requeue submission");
+                        return;
+                    }
+
                     match message {
                         Message::Request {
                             method,
@@ -361,8 +415,8 @@ impl Client {
                                                     return;
                                                 }
 
-                                                // make sure we still have retries left
-                                                if retries == 0 {
+                                                // make sure we still have retries left and may send it again
+                                                if retries == 0 || submission {
                                                     let _ = response.send(Err(Error::RequestTimeout));
                                                     return;
                                                 }
@@ -437,8 +491,8 @@ impl Client {
                                                     return;
                                                 }
 
-                                                // make sure we still have retries left
-                                                if retries == 0 {
+                                                // make sure we still have retries left and may send it again
+                                                if retries == 0 || submission {
                                                     let _ = response.send(Err(Error::RequestTimeout));
                                                     return;
                                                 }
@@ -609,6 +663,7 @@ impl Client {
             sender: message_tx,
             rotation_notify,
             retries: retries.unwrap_or(3),
+            request_timeout: request_timeout.unwrap_or(Duration::from_secs(30)),
             background_task,
             failback_task,
             unready_task,
@@ -623,8 +678,24 @@ impl Client {
         &self.endpoints
     }
 
+    /// Waits for `call`, for a submission no longer than the request timeout.
+    /// Giving up drops the answer's receiver, which is what keeps a submission
+    /// that is still queued from being written later.
+    async fn within_limit<T>(
+        &self,
+        method: &str,
+        call: impl std::future::Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        if !SUBMISSIONS.contains(&method) {
+            return call.await;
+        }
+        tokio::time::timeout(self.request_timeout, call)
+            .await
+            .unwrap_or(Err(Error::RequestTimeout))
+    }
+
     pub async fn request(&self, method: &str, params: Vec<JsonValue>) -> CallResult {
-        async move {
+        self.within_limit(method, async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.sender
                 .send(Message::Request {
@@ -636,10 +707,11 @@ impl Client {
                 .await
                 .map_err(errors::internal_error)?;
 
-            rx.await.map_err(errors::internal_error)?.map_err(errors::map_error)
-        }
+            rx.await.map_err(errors::internal_error)?
+        })
         .with_context(TRACER.context(method.to_string()))
         .await
+        .map_err(errors::map_error)
     }
 
     pub async fn subscribe(
@@ -648,7 +720,7 @@ impl Client {
         params: Vec<JsonValue>,
         unsubscribe: &str,
     ) -> Result<Subscription<JsonValue>, Error> {
-        async move {
+        self.within_limit(subscribe, async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.sender
                 .send(Message::Subscribe {
@@ -662,7 +734,7 @@ impl Client {
                 .map_err(errors::internal_error)?;
 
             rx.await.map_err(errors::internal_error)?
-        }
+        })
         .with_context(TRACER.context(subscribe.to_string()))
         .await
     }
